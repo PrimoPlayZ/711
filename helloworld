@@ -1,0 +1,266 @@
+/*
+* ==============================================================
+* โค้ด PID ที่เขียนเอง (ฉบับอัปเดต)
+* (อัปเดต): สร้าง Setpoint อัตโนมัติด้วย Waveform Generator
+* (Square Wave 0 <-> 45 องศา)
+* (เพิ่ม!) รับคำสั่ง 'square' หรือ 'sine' จาก Serial Monitor
+* ==============================================================
+*/
+
+
+#include <Encoder.h>   // Library สำหรับอ่าน Encoder
+#include <math.h>      // (เพิ่ม!) สำหรับ fmod, sinf, M_PI
+
+
+// (เพิ่ม!) ฟังก์ชันสร้าง Waveform
+float Generate_Square_Waveform( float t, float Amax, float freq, float phase_shift_deg) {
+
+
+ float ref_output = 0;
+ float T = 1.0/freq;
+ float phase_shift_time = (phase_shift_deg/360.0) * T;
+
+
+ float t_mod = fmod(t + phase_shift_time, T);
+
+
+ if (t_mod < T / 2.0) {
+   ref_output = +Amax;
+ }
+
+
+ return ref_output;
+}
+
+
+float Generate_Sine_Waveform(float t, float Amax, float freq, float phase_shift_deg) {
+  
+ float ref_output = 0;
+
+
+ float phase_shift_rad = (phase_shift_deg / 360.0f) * 4.0f * M_PI;
+
+
+ ref_output = Amax * sinf(2.0f * M_PI * freq * t + phase_shift_rad);
+
+
+ return ref_output;
+}
+
+
+
+
+// 1. กำหนดค่า Encoder
+const double COUNTS_PER_DEGREE = 10105.0 / 360.0;
+Encoder myEnc(2, 3);
+
+
+// 2. Hardware Pins
+#define MOTOR_PIN_A 9
+#define MOTOR_PIN_B 10
+
+
+// 3. System Variables
+double Setpoint;
+double Input;   
+double Output;  
+
+
+// (เพิ่ม!) Waveform Parameters
+const double WAVE_AMPLITUDE = 180.0;  // 0 ถึง 45 องศา
+const double WAVE_FREQUENCY = 0.4; // 0.1 Hz = 10 วินาที ต่อ 1 รอบ (5วิ ที่ 45, 5วิ ที่ 0)
+// (เพิ่ม!) ตัวแปรเลือก Waveform
+int waveType = 0; // 0 = Square, 1 = Sine
+
+
+// 4. PID Tuning
+double Kp = 7.8;
+double Ki = 4.0;
+double Kd = 0.35;
+
+
+// 5. PID Timing
+unsigned long lastTime = 0;
+const long Ts_millis = 5;          // Sample Time 10ms
+const double Ts_seconds = 0.010;
+
+
+// 6. PID Configuration
+const bool isReverse = true;     
+const double OutputLimit = 100.0;  
+const int Deadband = 20;           
+const double TOLERANCE = 2.0;
+
+
+// 7. PID State (ความจำ)
+double integralTerm = 0.0;
+double lastError = 0.0;   
+
+
+void setup() {
+ Serial.begin(115200);
+  pinMode(MOTOR_PIN_A, OUTPUT);
+ pinMode(MOTOR_PIN_B, OUTPUT);
+
+
+ // ตั้งค่าเริ่มต้น
+ Setpoint = 0.0;
+ myEnc.write(0);
+ Input = 0.0;
+ Output = 0.0;
+ lastTime = millis();
+  Serial.println("DIY PID Auto-Waveform. Send 'square' or 'sine' to change.");
+}
+
+
+// 3b. ฟังก์ชันขับมอเตอร์ (Muscle)
+void driveMotor(double pwmSignal) {
+// ... existing code ...
+ if (abs(pwmSignal) < Deadband) {
+   analogWrite(MOTOR_PIN_A, 0);
+   analogWrite(MOTOR_PIN_B, 0);
+ } else if (pwmSignal > 0) {
+   // PID (REVERSE) สั่งบวก (+) (Error ติดลบ = หมุนถอยหลัง)
+   analogWrite(MOTOR_PIN_A, (int)pwmSignal);
+   analogWrite(MOTOR_PIN_B, 0);
+ } else { // (pwmSignal < 0)
+   // PID (REVERSE) สั่งลบ (-) (Error เป็นบวก = หมุนเดินหน้า)
+   analogWrite(MOTOR_PIN_A, 0);
+   analogWrite(MOTOR_PIN_B, (int)abs(pwmSignal));
+ }
+}
+
+
+// (เพิ่ม!) ตัวแปรสำหรับจำ Setpoint และ WaveType
+static double lastSetpoint = 0.0;
+static int lastWaveType = 0;
+
+
+// 4. Loop การทำงาน (แบบใหม่)
+void loop() {
+  // (อัปเดต!) ตรวจสอบคำสั่งใหม่จาก Serial
+ if (Serial.available() > 0) {
+   String command = Serial.readStringUntil('\n');
+   command.trim(); // ลบช่องว่าง/CR/LF
+
+
+   if (command.equalsIgnoreCase("square")) {
+     waveType = 0;
+     Serial.println("Mode changing to: Square Wave");
+   } else if (command.equalsIgnoreCase("sine")) {
+     waveType = 1;
+     Serial.println("Mode changing to: Sine Wave");
+   } else if (command.length() > 0) { // (แก้ไข!) เปลี่ยนจาก !command.isEmpty()
+     Serial.print("Unknown command: ");
+     Serial.println(command);
+     Serial.println("Use 'square' or 'sine'.");
+   }
+  
+   // เคลียร์ buffer ที่เหลือ
+   while(Serial.available() > 0) { Serial.read(); }
+ }
+  // 4c. Logic "ตัวจับเวลา" (Timekeeper)
+ if (millis() - lastTime >= Ts_millis) {
+   lastTime = millis(); // อัปเดตเวลาล่าสุด
+
+
+   // (เพิ่ม!) ตรวจสอบการเปลี่ยนโหมด (Square <-> Sine)
+   if (waveType != lastWaveType) {
+       integralTerm = 0.0; // รีเซ็ต I-Term
+       lastError = 0.0;    // รีเซ็ต D-Term
+       lastWaveType = waveType; // อัปเดตโหมด
+       Serial.println("Mode changed. PID state reset.");
+   }
+
+
+   // ---------------------------------------------
+   // --- (เพิ่ม!) ขั้นที่ 4.5: สร้าง Setpoint (Waveform) ---
+   // ---------------------------------------------
+  
+   // คำนวณเวลา (หน่วยวินาที)
+   double t_seconds = (double)millis() / 2000.0;
+
+
+   // (อัปเดต!) เลือก Waveform ตาม 'waveType'
+
+
+   if (waveType == 0) {
+     // แบบที่ 1: Square Wave (0 <-> 45)
+     Setpoint = Generate_Square_Waveform(t_seconds, WAVE_AMPLITUDE, WAVE_FREQUENCY, 0.0);
+   } else {
+     // แบบที่ 2: Sine Wave (0 <-> 45)
+     // (Amax/2 + offset, shift -90 deg to start at 0)
+     double sine_raw = Generate_Sine_Waveform(t_seconds, WAVE_AMPLITUDE / 0.4, WAVE_FREQUENCY, -90.0);
+     Setpoint = (WAVE_AMPLITUDE / 2.0) + sine_raw;
+   }
+   // ----------------------------------------------------
+
+
+   // (อัปเดต!) ตรวจจับการเปลี่ยนแปลง Setpoint "แบบกระโดด" (สำหรับ Square Wave)
+   if (waveType == 0 && Setpoint != lastSetpoint) {
+       // ถ้าเป็น Square Wave และ Setpoint เปลี่ยน (เช่น จาก 0 -> 45)
+       integralTerm = 0.0; // รีเซ็ต I-Term (ป้องกัน Integral Windup/Overshoot)
+       lastError = 0.0;    // รีเซ็ต D-Term (ป้องกัน D-spike)
+       // Serial.print("Square wave jump detected. PID reset."); // (Optional: Debug)
+   }
+   lastSetpoint = Setpoint; // จำค่า Setpoint ปัจจุบัน
+
+
+   // ---------------------------------------------
+   // --- ขั้นที่ 5: การคำนวณ PID (The Brain) ---
+   // ---------------------------------------------
+
+
+   // A. อ่าน Input (ตา)
+   Input = myEnc.read() / COUNTS_PER_DEGREE;
+  
+   // B. คำนวณ Error
+   double error = Setpoint - Input;
+
+
+   // C. คำนวณ P Term
+   double pTerm = Kp * error;
+
+
+   // D. คำนวณ I Term (สะสม Error)
+   integralTerm += Ki * error * Ts_seconds;
+   integralTerm = constrain(integralTerm, -OutputLimit, OutputLimit);
+
+
+   // E. คำนวณ D Term (อัตราการเปลี่ยนแปลง Error)
+   double derivative = (error - lastError) / Ts_seconds;
+   double dTerm = Kd * derivative;
+  
+   // F. รวม P, I, D
+   Output = pTerm + integralTerm + dTerm;
+
+
+   // G. กลับค่า (REVERSE)
+   if (isReverse) {
+     Output = -Output;
+   }
+
+
+   // H. จำกัด Output (Clamping)
+   Output = constrain(Output, -OutputLimit, OutputLimit);
+
+
+   // I. "จำค่า" Error ไว้สำหรับรอบหน้า
+   lastError = error;
+  
+   // ---------------------------------------------
+
+
+   // J. สั่งงาน (กล้ามเนื้อ)
+   driveMotor(Output);
+    // K. พล็อตค่า (ส่งข้อมูล)
+   Serial.print(Setpoint);
+   Serial.print(",");
+   Serial.print(Input);
+   Serial.print(",");
+   Serial.println(Output);
+   }
+ }
+
+
+
